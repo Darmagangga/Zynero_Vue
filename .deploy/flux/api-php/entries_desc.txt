@@ -1,0 +1,13 @@
+journal_id | int | NO | PRI |  | auto_increment
+tenant_id | int | NO |  | 1 | 
+branch_id | int | YES | MUL | 1 | 
+source_module | varchar(50) | YES |  | MANUAL | 
+journal_number | varchar(50) | NO | MUL |  | 
+journal_date | date | NO | MUL |  | 
+description | text | YES |  |  | 
+total_debit | decimal(15,2) | YES |  | 0.00 | 
+total_credit | decimal(15,2) | YES |  | 0.00 | 
+status | enum('draft','posted','void','pending') | YES |  | draft | 
+created_by | int | YES |  |  | 
+created_at | timestamp | YES |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED
+updated_at | timestamp | YES |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED on update CURRENT_TIMESTAMP

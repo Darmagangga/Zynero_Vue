@@ -1,0 +1,18 @@
+id | int | NO | PRI |  | auto_increment
+invoice_no | varchar(50) | NO | UNI |  | 
+transaction_type | enum('in','out') | YES |  | in | 
+payment_method_id | int | YES |  |  | 
+coa_id | int | YES |  |  | 
+customer_name | varchar(255) | YES |  |  | 
+total_amount | decimal(15,2) | NO |  |  | 
+subtotal_amount | decimal(15,2) | YES |  | 0.00 | 
+tax_amount | decimal(15,2) | YES |  | 0.00 | 
+tax_rate | decimal(5,2) | YES |  | 0.00 | 
+tax_type | varchar(10) | YES |  | exclude | 
+cash_paid | decimal(15,2) | YES |  | 0.00 | 
+cash_change | decimal(15,2) | YES |  | 0.00 | 
+payment_method | varchar(50) | YES |  | Cash | 
+created_at | timestamp | YES |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED
+created_by | int | YES |  |  | 
+branch_id | int | YES |  | 1 | 
+status | enum('completed','void') | YES |  | completed | 

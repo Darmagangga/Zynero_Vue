@@ -1,0 +1,9 @@
+id | int | NO | PRI |  | auto_increment
+order_id | int | NO | MUL |  | 
+product_id | int | NO |  |  | 
+coa_id | int | YES |  |  | 
+category | varchar(50) | YES |  | Revenue | 
+product_name | varchar(100) | NO |  |  | 
+quantity | int | NO |  |  | 
+price | decimal(15,2) | NO |  |  | 
+subtotal | decimal(15,2) | NO |  |  | 

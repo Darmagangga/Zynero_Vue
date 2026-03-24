@@ -1,0 +1,6 @@
+kbid | int | NO | PRI |  | auto_increment
+kbkode | varchar(10) | NO |  |  | 
+kbnama | varchar(100) | NO |  |  | 
+persediaan_coa_id | int | NO |  |  | 
+hpp_coa_id | int | NO |  |  | 
+revenue_coa_id | int | NO |  |  | 

@@ -1,0 +1,1788 @@
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\cash-transaction\create.post.ts
+=================================================
+
+
+import { RowDataPacket } from 'mysql2'
+import { checkPeriodLock } from '~/server/utils/periodLock'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const body = await readBody(event)
+
+  // Validation
+  if (!body.cash_coa_id || !body.lines || body.lines.length === 0) {
+    throw createError({ statusCode: 400, statusMessage: 'Invalid input' })
+  }
+
+  // Check period lock
+  await checkPeriodLock(db, body.date)
+
+  const connection = await db.getConnection()
+  await connection.beginTransaction()
+
+  try {
+    const isUpdate = !!body.cash_id
+    let cashId = body.cash_id
+    let transactionNumber = ''
+
+    if (isUpdate) {
+        // Double check old date if updating
+        const [oldTxn] = await connection.query<RowDataPacket[]>('SELECT transaction_number, transaction_date FROM cash_transactions WHERE cash_id = ?', [cashId])
+        if (oldTxn[0]) {
+             await checkPeriodLock(db, oldTxn[0].transaction_date.toISOString().split('T')[0])
+             transactionNumber = oldTxn[0].transaction_number
+        }
+    }
+    const totalAmount = body.lines.reduce((sum: number, l: any) => sum + Number(l.amount), 0)
+
+    if (isUpdate) {
+      // === UPDATE MODE ===
+      // 1. Update Header
+      await connection.query(
+        `UPDATE cash_transactions SET 
+          transaction_date = ?, cash_account_id = ?, transaction_type = ?, 
+          description = ?, total_amount = ?, status = ?
+         WHERE cash_id = ?`,
+        [ body.date, body.cash_coa_id, body.type, body.description, totalAmount, body.status || 'draft', cashId ]
+      )
+
+      // 2. Clear Old Details
+      await connection.query('DELETE FROM cash_transaction_details WHERE cash_id = ?', [cashId])
+
+    } else {
+      // === CREATE MODE ===
+      // 1. Generate Transaction Number
+      const prefix = body.type === 'in' ? 'CI' : 'CO'
+      const dateStr = body.date.replace(/-/g, '')
+      const random = Math.floor(Math.random() * 1000).toString().padStart(3, '0')
+      transactionNumber = `${prefix}/${dateStr}/${random}`
+
+      // 2. Insert Header
+      const [headerResult] = await connection.query(
+        `INSERT INTO cash_transactions (
+          branch_id, transaction_number, transaction_date, cash_account_id, transaction_type, 
+          description, total_amount, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          body.branch_id || 1,
+          transactionNumber,
+          body.date,
+          body.cash_coa_id,
+          body.type,
+          body.description,
+          totalAmount,
+          body.status || 'draft'
+        ]
+      )
+      
+      // @ts-ignore
+      cashId = headerResult.insertId
+    }
+
+    // === COMMON: INSERT DETAILS ===
+    // 3. Insert Details (For both Create & Update)
+    const detailValues = body.lines.map((l: any) => [
+      cashId,
+      l.coa_id,
+      l.description || '',
+      l.amount
+    ])
+
+    if (detailValues.length > 0) {
+      await connection.query(
+        `INSERT INTO cash_transaction_details (cash_id, coa_id, description, amount) VALUES ?`,
+        [detailValues]
+      )
+    }
+
+    // === AUTOMATIC ACCOUNTING JOURNAL ===
+    // 4. Auto Journaling logic if status is 'posted'
+    
+    // Always delete old journal entry first (in case it was posted and now updated/reverted)
+    await connection.query('DELETE FROM journal_entries WHERE journal_number = ?', [transactionNumber])
+
+    if (body.status === 'posted') {
+      const isCashIn = body.type === 'in'
+      
+      const [jHeaderResult] = await connection.query(
+        `INSERT INTO journal_entries (
+          tenant_id, branch_id, source_module, journal_number, journal_date, 
+          description, total_debit, total_credit, status, created_by
+        ) VALUES (1, ?, 'CASH', ?, ?, ?, ?, ?, 'posted', 1)`,
+        [
+          body.branch_id || 1,
+          transactionNumber,
+          body.date,
+          body.description || (isCashIn ? 'Penerimaan Kas/Bank' : 'Pengeluaran Kas/Bank'),
+          totalAmount,
+          totalAmount
+        ]
+      )
+      
+      // @ts-ignore
+      const journalId = jHeaderResult.insertId
+      let lineOrder = 1
+      const jLines = []
+
+      // Kas account (cash_coa_id)
+      jLines.push([
+        journalId,
+        body.cash_coa_id,
+        body.description || (isCashIn ? 'Penerimaan Kas/Bank' : 'Pengeluaran Kas/Bank'),
+        isCashIn ? totalAmount : 0, // Cash IN -> Debit Kas, Cash OUT -> Kredit Kas
+        isCashIn ? 0 : totalAmount,
+        lineOrder++
+      ])
+
+      // Detail accounts (lawan)
+      for (const line of body.lines) {
+        jLines.push([
+          journalId,
+          line.coa_id,
+          line.description || '',
+          isCashIn ? 0 : Number(line.amount), // Cash IN -> Kredit Lawan (ex: Pendapatan), Cash OUT -> Debit Lawan (ex: Biaya)
+          isCashIn ? Number(line.amount) : 0,
+          lineOrder++
+        ])
+      }
+
+      await connection.query(
+        `INSERT INTO journal_entry_lines (journal_id, coa_id, description, debit, credit, line_order) VALUES ?`,
+        [jLines]
+      )
+    }
+
+    await connection.commit()
+    return { 
+      success: true, 
+      message: isUpdate ? 'Cash transaction updated' : 'Cash transaction saved', 
+      id: cashId 
+    }
+
+  } catch (error: any) {
+    await connection.rollback()
+    console.error('Save Cash Transaction Error:', error)
+    throw createError({
+      statusCode: 500,
+      statusMessage: error.message || 'Failed to save transaction'
+    })
+  } finally {
+    connection.release()
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\cash-transaction\delete.post.ts
+=================================================
+
+
+import { RowDataPacket } from 'mysql2'
+import { checkPeriodLock } from '~/server/utils/periodLock'
+
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const body = await readBody(event)
+  const id = body.cash_id
+
+  if (!id) {
+    throw createError({ statusCode: 400, statusMessage: 'ID is required' })
+  }
+
+  const connection = await db.getConnection()
+  await connection.beginTransaction()
+
+  try {
+     // Check period lock
+    const [txn] = await connection.query<RowDataPacket[]>('SELECT transaction_date FROM cash_transactions WHERE cash_id = ?', [id])
+    if (txn[0]) {
+        await checkPeriodLock(db, txn[0].transaction_date.toISOString().split('T')[0])
+    } else {
+         throw createError({ statusCode: 404, statusMessage: 'Transaction not found' })
+    }
+
+    // 1. Check if exists
+    const [rows] = await connection.query<RowDataPacket[]>(
+      'SELECT cash_id FROM cash_transactions WHERE cash_id = ?', 
+      [id]
+    )
+    if (rows.length === 0) {
+      throw createError({ statusCode: 404, statusMessage: 'Transaction not found' })
+    }
+
+    // 2. Delete Details (Cascading usually handles this, but safer to be explicit)
+    await connection.query('DELETE FROM cash_transaction_details WHERE cash_id = ?', [id])
+
+    // 3. Delete Header
+    await connection.query('DELETE FROM cash_transactions WHERE cash_id = ?', [id])
+
+    // No Journal Delete needed (Auto-Posting disabled).
+    
+    await connection.commit()
+    return { success: true, message: 'Transaction deleted successfully' }
+
+  } catch (error: any) {
+    await connection.rollback()
+    console.error('Delete Cash Transaction Error:', error)
+    throw createError({
+      statusCode: 500,
+      statusMessage: error.message || 'Failed to delete transaction'
+    })
+  } finally {
+    connection.release()
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\cash-transaction\list.get.ts
+=================================================
+
+import { RowDataPacket } from 'mysql2'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const query = getQuery(event)
+  
+  try {
+    const page = Number(query.page) || 1
+    const limit = Number(query.limit) || 10
+    const offset = (page - 1) * limit
+    const search = query.search ? `%${query.search}%` : null
+    const type = query.type // 'in' or 'out' or null
+
+    let sql = `
+      SELECT 
+        c.*, 
+        a.coa_name as cash_account_name, 
+        a.coa_code as cash_account_code,
+        b.branch_name
+      FROM cash_transactions c
+      LEFT JOIN coa_accounts a ON c.cash_account_id = a.coa_id
+      LEFT JOIN branches b ON c.branch_id = b.branch_id
+    `
+    
+    let countSql = `SELECT COUNT(*) as total FROM cash_transactions c`
+    
+    const params: any[] = []
+    const countParams: any[] = []
+    const conditions: string[] = []
+
+    // Search
+    if (search) {
+      conditions.push(`(c.transaction_number LIKE ? OR c.description LIKE ?)`)
+      params.push(search, search)
+      countParams.push(search, search)
+    }
+
+    // Filter Type
+    if (type) {
+      conditions.push(`c.transaction_type = ?`)
+      params.push(type)
+      countParams.push(type)
+    }
+
+    if (query.startDate) {
+      conditions.push('c.transaction_date >= ?');
+      params.push(query.startDate);
+      countParams.push(query.startDate);
+    }
+
+    if (query.endDate) {
+      conditions.push('c.transaction_date <= ?');
+      params.push(query.endDate);
+      countParams.push(query.endDate);
+    }
+
+    if (query.branch_id && !['0', 'all', 'null', 'undefined', ''].includes(String(query.branch_id))) {
+      conditions.push('c.branch_id = ?');
+      params.push(query.branch_id);
+      countParams.push(query.branch_id);
+    }
+
+    if (conditions.length > 0) {
+      const whereClause = ' WHERE ' + conditions.join(' AND ')
+      sql += whereClause
+      countSql += whereClause
+    }
+
+    // Order & Limit
+    sql += ` ORDER BY c.transaction_date DESC, c.created_at DESC LIMIT ? OFFSET ?`
+    params.push(limit, offset)
+
+    const [rows] = await db.query<RowDataPacket[]>(sql, params)
+    const [countResult] = await db.query<RowDataPacket[]>(countSql, countParams)
+    const total = countResult[0]?.total || 0
+
+    return {
+      data: rows,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit)
+    }
+
+  } catch (error: any) {
+    console.error('Fetch Cash Transactions Error:', error)
+    throw createError({
+      statusCode: 500,
+      statusMessage: error.message
+    })
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\cash-transaction\[id].get.ts
+=================================================
+
+import { RowDataPacket } from 'mysql2'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const id = getRouterParam(event, 'id')
+
+  if (!id) {
+    throw createError({ statusCode: 400, statusMessage: 'ID is required' })
+  }
+
+  try {
+    // 1. Get Header
+    const [headerRows] = await db.query<RowDataPacket[]>(
+      `SELECT 
+        cash_id, transaction_number, transaction_date, cash_account_id, 
+        transaction_type, description, total_amount, status
+       FROM cash_transactions 
+       WHERE cash_id = ?`,
+      [id]
+    )
+    
+    const header = headerRows[0]
+    if (!header) {
+      throw createError({ statusCode: 404, statusMessage: 'Transaction not found' })
+    }
+
+    // 2. Get Details (Lines)
+    const [lines] = await db.query<RowDataPacket[]>(
+      `SELECT 
+        detail_id, coa_id, description, amount
+       FROM cash_transaction_details
+       WHERE cash_id = ?
+       ORDER BY detail_id ASC`,
+      [id]
+    )
+
+    // Format Date for Frontend Input (YYYY-MM-DD)
+    // Note: mysql2 usually returns Date object.
+    const dateObj = new Date(header.transaction_date)
+    // Adjust for timezone offset to prevent off-by-one day issues
+    const year = dateObj.getFullYear()
+    const month = String(dateObj.getMonth() + 1).padStart(2, '0')
+    const day = String(dateObj.getDate()).padStart(2, '0')
+    const formattedDate = `${year}-${month}-${day}` // Or use date-fns/moment if available
+
+    return {
+      ...header,
+      transaction_date: formattedDate, // Override with string
+      lines: lines.map((l: any) => ({
+        ...l,
+        _id: l.detail_id // Unique key for v-for
+      }))
+    }
+
+  } catch (error: any) {
+    console.error('Get Cash Transaction Error:', error)
+    throw createError({
+      statusCode: error.statusCode || 500,
+      statusMessage: error.message
+    })
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\coa\create.post.ts
+=================================================
+import { RowDataPacket, ResultSetHeader } from 'mysql2';
+
+export default defineEventHandler(async (event) => {
+  const db = useDb();
+  const body = await readBody(event);
+
+  // Hardcode values for now (assuming session or fixed tenant)
+  const tenantId = 1;
+  const createdBy = 1;
+
+  try {
+    let coaLevel = 1;
+    let normalBalance = body.normal_balance;
+
+    // Logic: Calculate Level from Parent
+    if (body.parent_coa_id) {
+      const [parent] = await db.query<RowDataPacket[]>(
+        'SELECT coa_level FROM coa_accounts WHERE coa_id = ?', 
+        [body.parent_coa_id]
+      );
+      
+      const parentRow = parent[0];
+      if (parentRow) {
+        coaLevel = parentRow.coa_level + 1;
+      }
+    }
+
+    // Logic: Auto Normal Balance if not provided explicitly (though frontend should send it)
+    if (!normalBalance) {
+      if (['ASSET', 'EXPENSE'].includes(body.account_class)) {
+        normalBalance = 'D';
+      } else {
+        normalBalance = 'K';
+      }
+    }
+
+    const sql = `
+      INSERT INTO coa_accounts (
+        tenant_id, 
+        coa_code, 
+        coa_name, 
+        parent_coa_id, 
+        coa_level, 
+        account_class, 
+        account_subclass, 
+        normal_balance, 
+        is_postable, 
+        is_active, 
+        cashflow_category, 
+        coa_note, 
+        created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `;
+
+    const values = [
+      tenantId,
+      body.coa_code,
+      body.coa_name,
+      body.parent_coa_id || null,
+      coaLevel,
+      body.account_class,
+      body.account_subclass,
+      normalBalance,
+      body.is_postable ? 1 : 0,
+      body.is_active ? 1 : 0,
+      body.cashflow_category || null,
+      body.coa_note || null,
+      createdBy
+    ];
+
+    const [result] = await db.query<ResultSetHeader>(sql, values);
+
+    return { 
+      success: true, 
+      message: 'Chart of Account created successfully', 
+      id: result.insertId 
+    };
+
+  } catch (error) {
+    console.error('Create COA Error:', error);
+    throw createError({
+      statusCode: 500,
+      statusMessage: error.message || 'Database Insert Failed',
+    });
+  }
+});
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\coa\list.get.ts
+=================================================
+import { RowDataPacket } from 'mysql2';
+
+export default defineEventHandler(async (event) => {
+  const db = useDb();
+  
+  try {
+    // Select all necessary columns for the list view
+    const query = getQuery(event);
+    const page = Number(query.page) || 1;
+    const limit = Number(query.limit) || 10;
+    const offset = (page - 1) * limit;
+    const search = query.search ? `%${query.search}%` : null;
+
+    let sql = 'SELECT coa_id, coa_code, coa_name, coa_level, account_class, normal_balance, is_active,is_postable FROM coa_accounts';
+    let countSql = 'SELECT COUNT(*) as total FROM coa_accounts';
+    const params: any[] = [];
+    const countParams: any[] = [];
+
+    // Add Search Condition
+    if (search) {
+      const whereClause = ' WHERE coa_code LIKE ? OR coa_name LIKE ?';
+      sql += whereClause;
+      countSql += whereClause;
+      params.push(search, search);
+      countParams.push(search, search);
+    }
+
+    // Add Sorting
+    sql += ' ORDER BY coa_code ASC';
+
+    // Add Pagination
+    sql += ' LIMIT ? OFFSET ?';
+    params.push(limit, offset);
+
+    // Execute Queries
+    const [rows] = await db.query<RowDataPacket[]>(sql, params);
+    const [countResult] = await db.query<RowDataPacket[]>(countSql, countParams);
+    
+    const total = countResult[0]?.total || 0;
+
+    return {
+      data: rows,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit)
+    };
+  } catch (error) {
+    console.error('Fetch COA Error:', error);
+    // Throw error to frontend instead of hiding it with empty array, so we see the red error box
+    throw createError({
+      statusCode: 500,
+      statusMessage: 'Database Error: ' + (error as Error).message
+    });
+  }
+});
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\coa\[id].get.ts
+=================================================
+import { RowDataPacket } from 'mysql2';
+
+export default defineEventHandler(async (event) => {
+  const db = useDb();
+  const id = getRouterParam(event, 'id');
+
+  try {
+    const [rows] = await db.query<RowDataPacket[]>(
+      'SELECT * FROM coa_accounts WHERE coa_id = ?',
+      [id]
+    );
+
+    if (!rows.length) {
+      throw createError({
+        statusCode: 404,
+        statusMessage: 'Account not found'
+      });
+    }
+
+    return rows[0];
+  } catch (error) {
+    if ((error as any).statusCode === 404) throw error;
+    console.error('Get COA Error:', error);
+    throw createError({
+      statusCode: 500,
+      statusMessage: 'Database Error: ' + (error as Error).message
+    });
+  }
+});
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\coa\[id].put.ts
+=================================================
+import { RowDataPacket, ResultSetHeader } from 'mysql2';
+
+export default defineEventHandler(async (event) => {
+  const db = useDb();
+  const id = getRouterParam(event, 'id');
+  const body = await readBody(event);
+
+  try {
+    // Check if account exists
+    const [existing] = await db.query<RowDataPacket[]>(
+      'SELECT coa_id FROM coa_accounts WHERE coa_id = ?',
+      [id]
+    );
+
+    if (!existing.length) {
+      throw createError({
+        statusCode: 404,
+        statusMessage: 'Account not found'
+      });
+    }
+
+    // Calculate level from parent
+    let coaLevel = 1;
+    if (body.parent_coa_id) {
+      const [parent] = await db.query<RowDataPacket[]>(
+        'SELECT coa_level FROM coa_accounts WHERE coa_id = ?',
+        [body.parent_coa_id]
+      );
+      const parentRow = parent[0];
+      if (parentRow) {
+        coaLevel = parentRow.coa_level + 1;
+      }
+    }
+
+    // Auto Normal Balance
+    let normalBalance = body.normal_balance;
+    if (!normalBalance) {
+      normalBalance = ['ASSET', 'EXPENSE'].includes(body.account_class) ? 'D' : 'K';
+    }
+
+    const sql = `
+      UPDATE coa_accounts SET
+        coa_code = ?,
+        coa_name = ?,
+        parent_coa_id = ?,
+        coa_level = ?,
+        account_class = ?,
+        account_subclass = ?,
+        normal_balance = ?,
+        is_postable = ?,
+        is_active = ?,
+        cashflow_category = ?,
+        coa_note = ?,
+        updated_at = NOW()
+      WHERE coa_id = ?
+    `;
+
+    const values = [
+      body.coa_code,
+      body.coa_name,
+      body.parent_coa_id || null,
+      coaLevel,
+      body.account_class,
+      body.account_subclass,
+      normalBalance,
+      body.is_postable ? 1 : 0,
+      body.is_active ? 1 : 0,
+      body.cashflow_category || null,
+      body.coa_note || null,
+      id
+    ];
+
+    await db.query<ResultSetHeader>(sql, values);
+
+    return {
+      success: true,
+      message: 'Chart of Account updated successfully'
+    };
+
+  } catch (error) {
+    if ((error as any).statusCode === 404) throw error;
+    console.error('Update COA Error:', error);
+    throw createError({
+      statusCode: 500,
+      statusMessage: (error as Error).message || 'Database Update Failed',
+    });
+  }
+});
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\journal\create.post.ts
+=================================================
+import { RowDataPacket, ResultSetHeader } from 'mysql2';
+
+export default defineEventHandler(async (event) => {
+  const db = useDb();
+  const body = await readBody(event);
+
+  const tenantId = 1;
+  const createdBy = 1;
+
+  // Validate
+  if (!body.journal_date) {
+    throw createError({ statusCode: 400, statusMessage: 'Journal date is required' });
+  }
+  if (!body.lines || !Array.isArray(body.lines) || body.lines.length < 2) {
+    throw createError({ statusCode: 400, statusMessage: 'At least 2 journal lines are required' });
+  }
+
+  // Check period lock
+  await checkPeriodLock(db, body.journal_date)
+
+  // Validate debit = credit
+  const totalDebit = body.lines.reduce((sum: number, l: any) => sum + (Number(l.debit) || 0), 0);
+  const totalCredit = body.lines.reduce((sum: number, l: any) => sum + (Number(l.credit) || 0), 0);
+  
+  if (Math.abs(totalDebit - totalCredit) > 0.01) {
+    throw createError({ statusCode: 400, statusMessage: `Debit (${totalDebit}) and Credit (${totalCredit}) must be equal` });
+  }
+
+  const connection = await db.getConnection();
+  
+  try {
+    await connection.beginTransaction();
+
+    // Generate journal number
+    const [lastJournal] = await connection.query<RowDataPacket[]>(
+      "SELECT journal_number FROM journal_entries WHERE tenant_id = ? ORDER BY journal_id DESC LIMIT 1",
+      [tenantId]
+    );
+    
+    let nextNumber = 1;
+    if (lastJournal.length > 0) {
+      const lastNum = lastJournal[0].journal_number.replace('JE-', '');
+      nextNumber = parseInt(lastNum) + 1;
+    }
+    const journalNumber = `JE-${String(nextNumber).padStart(5, '0')}`;
+
+    // Insert header
+    const [headerResult] = await connection.query<ResultSetHeader>(
+      `INSERT INTO journal_entries (tenant_id, branch_id, journal_number, journal_date, description, total_debit, total_credit, status, created_by) 
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [tenantId, body.branch_id || 1, journalNumber, body.journal_date, body.description || '', totalDebit, totalCredit, body.status || 'draft', createdBy]
+    );
+
+    const journalId = headerResult.insertId;
+
+    // Insert lines
+    for (let i = 0; i < body.lines.length; i++) {
+      const line = body.lines[i];
+      if (!line.coa_id) continue;
+      
+      await connection.query<ResultSetHeader>(
+        `INSERT INTO journal_entry_lines (journal_id, coa_id, description, debit, credit, line_order) 
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [journalId, line.coa_id, line.description || '', Number(line.debit) || 0, Number(line.credit) || 0, i + 1]
+      );
+    }
+
+    await connection.commit();
+
+    return {
+      success: true,
+      message: 'Journal entry created successfully',
+      id: journalId,
+      journal_number: journalNumber
+    };
+
+  } catch (error) {
+    await connection.rollback();
+    console.error('Create Journal Error:', error);
+    throw createError({
+      statusCode: 500,
+      statusMessage: (error as Error).message || 'Database Error'
+    });
+  } finally {
+    connection.release();
+  }
+});
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\journal\delete.post.ts
+=================================================
+
+
+import { RowDataPacket } from 'mysql2'
+import { checkPeriodLock } from '~/server/utils/periodLock'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const body = await readBody(event)
+  const id = body.journal_id
+
+  if (!id) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: 'Journal ID is required'
+    })
+  }
+
+  try {
+    // Check period lock
+    const [txn] = await db.query<RowDataPacket[]>('SELECT journal_date FROM journal_entries WHERE journal_id = ?', [id])
+    if (txn[0]) {
+        await checkPeriodLock(db, txn[0].journal_date.toISOString().split('T')[0])
+    } else {
+         throw createError({ statusCode: 404, statusMessage: 'Journal entry not found' })
+    }
+
+    // Delete Journal (Cascading delete should handle lines if Foreign Keys are set up correctly)
+    // If not, we should delete lines first manually, but assuming FK ON DELETE CASCADE based on standard practice.
+    // Checking sql: FOREIGN KEY (journal_id) REFERENCES journal_entries(journal_id) ON DELETE CASCADE
+    // Yes, sql file shows ON DELETE CASCADE. So deleting parent is enough.
+
+    const [result] = await db.query(
+      'DELETE FROM journal_entries WHERE journal_id = ?',
+      [id]
+    )
+
+    if ((result as any).affectedRows === 0) {
+      throw createError({
+        statusCode: 404,
+        statusMessage: 'Journal entry not found'
+      })
+    }
+
+    return {
+      success: true,
+      message: 'Journal entry deleted successfully'
+    }
+
+  } catch (error: any) {
+    console.error('Delete Journal Error:', error)
+    throw createError({
+      statusCode: 500,
+      statusMessage: error.message || 'Failed to delete journal'
+    })
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\journal\list.get.ts
+=================================================
+import { RowDataPacket } from 'mysql2';
+
+export default defineEventHandler(async (event) => {
+  const db = useDb();
+  const query = getQuery(event);
+  
+  const page = Number(query.page) || 1;
+  const limit = Number(query.limit) || 10;
+  const offset = (page - 1) * limit;
+  const search = query.search ? `%${query.search}%` : null;
+
+  try {
+    let sql = `
+      SELECT j.*, b.branch_name,
+        (SELECT COUNT(*) FROM journal_entry_lines WHERE journal_id = j.journal_id) as line_count
+      FROM journal_entries j
+      LEFT JOIN branches b ON j.branch_id = b.branch_id
+    `;
+    let countSql = 'SELECT COUNT(*) as total FROM journal_entries j';
+    const params: any[] = [];
+    const countParams: any[] = [];
+    const whereConditions: string[] = [];
+
+    if (search) {
+      whereConditions.push('(j.journal_number LIKE ? OR j.description LIKE ?)');
+      params.push(search, search);
+      countParams.push(search, search);
+    }
+
+    if (query.startDate) {
+      whereConditions.push('j.journal_date >= ?');
+      params.push(query.startDate);
+      countParams.push(query.startDate);
+    }
+
+    if (query.endDate) {
+      whereConditions.push('j.journal_date <= ?');
+      params.push(query.endDate);
+      countParams.push(query.endDate);
+    }
+
+    if (query.branch_id && !['0', 'all', 'null', 'undefined', ''].includes(String(query.branch_id))) {
+      whereConditions.push('j.branch_id = ?');
+      params.push(query.branch_id);
+      countParams.push(query.branch_id);
+    }
+
+    if (whereConditions.length > 0) {
+      const whereClause = ' WHERE ' + whereConditions.join(' AND ');
+      sql += whereClause;
+      countSql += whereClause;
+    }
+
+    // Sorting
+    const sortKey = (query.sortKey as string) || 'journal_date';
+    const sortOrder = query.sortOrder === 'asc' ? 'ASC' : 'DESC';
+    const allowedSorts = ['journal_number', 'journal_date', 'description', 'total_debit', 'total_credit', 'status'];
+    const orderBy = allowedSorts.includes(sortKey) ? `j.${sortKey}` : 'j.journal_date';
+
+    sql += ` ORDER BY ${orderBy} ${sortOrder}, j.journal_id DESC`;
+    sql += ' LIMIT ? OFFSET ?';
+    params.push(limit, offset);
+
+    const [rows] = await db.query<RowDataPacket[]>(sql, params);
+    const [countResult] = await db.query<RowDataPacket[]>(countSql, countParams);
+    const total = countResult[0]?.total || 0;
+
+    return {
+      data: rows,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit)
+    };
+  } catch (error) {
+    console.error('List Journal Error:', error);
+    throw createError({
+      statusCode: 500,
+      statusMessage: (error as Error).message || 'Database Error'
+    });
+  }
+});
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\journal\update.post.ts
+=================================================
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const body = await readBody(event)
+
+  if (!body.journal_id) {
+    throw createError({ statusCode: 400, statusMessage: 'Journal ID is required' })
+  }
+
+  const connection = await db.getConnection()
+  await connection.beginTransaction()
+
+  try {
+    // Check period lock for New Date
+    await checkPeriodLock(db, body.journal_date)
+
+    // Check period lock for Old Date (must query first)
+    const [oldTxn] = await connection.query<RowDataPacket[]>('SELECT journal_date FROM journal_entries WHERE journal_id = ?', [body.journal_id])
+    if (oldTxn[0]) {
+        await checkPeriodLock(db, oldTxn[0].journal_date.toISOString().split('T')[0])
+    }
+    // 1. Update Header
+    await connection.query(
+      `UPDATE journal_entries 
+       SET journal_date = ?, 
+           description = ?, 
+           status = ?, 
+           updated_at = NOW() 
+       WHERE journal_id = ?`,
+      [
+        body.journal_date,
+        body.description,
+        body.status,
+        body.journal_id
+      ]
+    )
+
+    // 2. Delete Old Lines (Replace strategy)
+    await connection.query('DELETE FROM journal_entry_lines WHERE journal_id = ?', [body.journal_id])
+
+    // 3. Insert New Lines
+    const lineValues = body.lines.map((line: any, index: number) => [
+      body.journal_id,
+      line.coa_id,
+      line.description || '',
+      line.debit || 0,
+      line.credit || 0,
+      index + 1 // line_order
+    ])
+
+    if (lineValues.length > 0) {
+      const sqlLines = `INSERT INTO journal_entry_lines (journal_id, coa_id, description, debit, credit, line_order) VALUES ?`
+      await connection.query(sqlLines, [lineValues])
+    }
+    
+    // 4. Update Totals in Header (Optional but good practice)
+    const totalDebit = body.lines.reduce((sum: number, l: any) => sum + Number(l.debit), 0)
+    const totalCredit = body.lines.reduce((sum: number, l: any) => sum + Number(l.credit), 0)
+    
+    await connection.query(
+      'UPDATE journal_entries SET total_debit = ?, total_credit = ? WHERE journal_id = ?',
+      [totalDebit, totalCredit, body.journal_id]
+    )
+
+    await connection.commit()
+
+    return { success: true, message: 'Journal updated successfully' }
+
+  } catch (error: any) {
+    await connection.rollback()
+    console.error('Update Journal Error:', error)
+    throw createError({
+      statusCode: 500,
+      statusMessage: error.message || 'Failed to update journal'
+    })
+  } finally {
+    connection.release()
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\journal\[id].get.ts
+=================================================
+
+import { defineEventHandler, getRouterParam } from 'h3'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const id = getRouterParam(event, 'id')
+  
+  if (!id) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: 'Journal ID is required'
+    })
+  }
+
+  try {
+    // 1. Get Journal Header using correct PK 'journal_id'
+    const [rows] = await db.query(
+      `SELECT *, DATE_FORMAT(journal_date, '%Y-%m-%d') as formatted_date FROM journal_entries WHERE journal_id = ?`,
+      [id]
+    )
+    const journal: any = Array.isArray(rows) ? rows[0] : null
+
+    if (journal && journal.formatted_date) {
+      journal.journal_date = journal.formatted_date
+    }
+
+    if (!journal) {
+      throw createError({
+        statusCode: 404,
+        statusMessage: 'Journal entry not found'
+      })
+    }
+
+    // 2. Get Journal Lines from specific table 'journal_entry_lines'
+    // Correct FK is 'journal_id'
+    const [lines] = await db.query(
+      `SELECT jl.*, ca.coa_code, ca.coa_name 
+       FROM journal_entry_lines jl
+       LEFT JOIN coa_accounts ca ON jl.coa_id = ca.coa_id
+       WHERE jl.journal_id = ?
+       ORDER BY jl.line_order ASC, jl.line_id ASC`,
+      [id]
+    )
+
+    return {
+      status: 'success',
+      data: {
+        ...journal,
+        lines: lines || []
+      }
+    }
+
+  } catch (error: any) {
+    console.error('Fetch Journal Error:', error)
+    throw createError({
+      statusCode: 500,
+      statusMessage: error.message || 'Internal Server Error'
+    })
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\ledger\list.get.ts
+=================================================
+
+import { RowDataPacket } from 'mysql2'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const query = getQuery(event)
+  
+  const coaId = query.coa_id
+  const startDate = query.start_date || new Date().getFullYear() + '-01-01'
+  const endDate = query.end_date || new Date().toISOString().split('T')[0]
+
+  if (!coaId) {
+    return { opening_balance: 0, transactions: [], ending_balance: 0 }
+  }
+
+  try {
+    // 1. Get Account Info (Normal Balance)
+    const [accountRows] = await db.query<RowDataPacket[]>(
+      'SELECT normal_balance, coa_name, coa_code FROM coa_accounts WHERE coa_id = ?', 
+      [coaId]
+    )
+    const account = accountRows[0]
+    if (!account) throw new Error('Account not found')
+    
+    // 2. Helper to construct UNION query for a specific condition (Opening or Range)
+    const getUnionQuery = (dateCondition: string, dateParams: any[]) => {
+      // A. Journal Lines
+      let sql = `
+        SELECT 
+          j.journal_date as date, 
+          j.journal_number as ref_number, 
+          COALESCE(l.description, j.description) as description,
+          j.description as header_desc,
+          l.debit, 
+          l.credit,
+          j.created_at
+        FROM journal_entry_lines l
+        JOIN journal_entries j ON l.journal_id = j.journal_id
+        WHERE l.coa_id = ? AND ${dateCondition} AND j.status = 'posted'
+      `
+      const params = [coaId, ...dateParams]
+
+      // B. Cash Transactions - Header Side (If this COA is the Cash Account)
+      // Cash In -> Debit, Cash Out -> Credit
+      sql += ` UNION ALL
+        SELECT 
+          c.transaction_date as date,
+          c.transaction_number as ref_number,
+          c.description,
+          c.description as header_desc,
+          IF(c.transaction_type = 'in', c.total_amount, 0) as debit,
+          IF(c.transaction_type = 'out', c.total_amount, 0) as credit,
+          c.created_at
+        FROM cash_transactions c
+        WHERE c.cash_account_id = ? AND ${dateCondition.replace(/j\.journal_date/g, 'c.transaction_date')} AND c.status = 'posted'
+      `
+      params.push(coaId, ...dateParams)
+
+      // C. Cash Transactions - Detail Side (If this COA is the Counter Account)
+      // Cash In -> Credit (Income), Cash Out -> Debit (Expense)
+      sql += ` UNION ALL
+        SELECT 
+          c.transaction_date as date,
+          c.transaction_number as ref_number,
+          COALESCE(d.description, c.description) as description,
+          c.description as header_desc,
+          IF(c.transaction_type = 'out', d.amount, 0) as debit,
+          IF(c.transaction_type = 'in', d.amount, 0) as credit,
+          c.created_at
+        FROM cash_transaction_details d
+        JOIN cash_transactions c ON d.cash_id = c.cash_id
+        WHERE d.coa_id = ? AND ${dateCondition.replace(/j\.journal_date/g, 'c.transaction_date')} AND c.status = 'posted'
+      `
+      params.push(coaId, ...dateParams)
+
+      return { sql, params }
+    }
+
+    // 3. Opening Balance Logic
+    // date < startDate
+    const op = getUnionQuery('j.journal_date < ?', [startDate])
+    // Sum logic is easiest by wrapping the UNION in a subquery
+    const [opRows] = await db.query<RowDataPacket[]>(
+      `SELECT SUM(u.debit) as total_debit, SUM(u.credit) as total_credit FROM (${op.sql}) as u`,
+      op.params
+    )
+    let openingBal = (Number(opRows[0]?.total_debit) || 0) - (Number(opRows[0]?.total_credit) || 0)
+
+    // 4. Transactions List
+    // date BETWEEN start AND end
+    const tx = getUnionQuery('j.journal_date BETWEEN ? AND ?', [startDate, endDate])
+    
+    // Final Select with Sort
+    const [transactions] = await db.query<RowDataPacket[]>(
+      `SELECT * FROM (${tx.sql}) as u ORDER BY u.date ASC, u.created_at ASC`,
+      tx.params
+    )
+    
+    // Map to simple structure for UI
+    const mappedTransactions = transactions.map((t: any) => ({
+      journal_date: t.date,
+      journal_number: t.ref_number,
+      description: t.description,
+      header_desc: t.header_desc,
+      debit: Number(t.debit),
+      credit: Number(t.credit)
+    }))
+
+    return {
+      account,
+      opening_balance: openingBal,
+      transactions: mappedTransactions
+    }
+
+  } catch (error: any) {
+    console.error('Ledger API Error:', error)
+    throw createError({
+      statusCode: 500,
+      statusMessage: error.message
+    })
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\period\index.ts
+=================================================
+import { RowDataPacket, ResultSetHeader } from 'mysql2'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const method = getMethod(event)
+  const tenantId = 1
+
+  try {
+    if (method === 'GET') {
+      const connection = await db.getConnection()
+      try {
+          await connection.beginTransaction()
+
+          // 1. Detect Active Months from Transactions
+          const [activeMonths] = await connection.query<RowDataPacket[]>(`
+            SELECT DISTINCT DATE_FORMAT(date, '%Y-%m-01') as month_start
+            FROM (
+                SELECT journal_date as date FROM journal_entries
+                UNION ALL
+                SELECT transaction_date as date FROM cash_transactions
+                UNION ALL
+                SELECT created_at as date FROM pos_orders
+            ) combined
+            WHERE date IS NOT NULL
+          `)
+
+          // 2. Sync with Periods Table
+          for (const m of activeMonths) {
+            const startDate = m.month_start
+            const d = new Date(startDate)
+            const endDate = new Date(d.getFullYear(), d.getMonth() + 1, 0).toISOString().split('T')[0] // Last day of month
+            const monthName = d.toLocaleString('default', { month: 'short', year: 'numeric' })
+            
+            // Check existence
+            const [exists] = await connection.query<RowDataPacket[]>(
+                `SELECT period_id FROM accounting_periods WHERE start_date = ?`, 
+                [startDate]
+            )
+
+            if (exists.length === 0) {
+                await connection.query(
+                    `INSERT INTO accounting_periods (tenant_id, period_name, start_date, end_date, is_locked, notes) 
+                     VALUES (?, ?, ?, ?, 0, 'Auto-generated')`,
+                    [tenantId, monthName, startDate, endDate]
+                )
+            }
+          }
+
+          await connection.commit()
+
+          // 3. Return All Periods
+          const [rows] = await connection.query<RowDataPacket[]>(
+            'SELECT * FROM accounting_periods WHERE tenant_id = ? ORDER BY start_date DESC',
+            [tenantId]
+          )
+          return rows
+
+      } catch (err) {
+          await connection.rollback()
+          throw err
+      } finally {
+          connection.release()
+      }
+    }
+
+    // Toggle Lock Status
+    if (method === 'PUT') {
+        const body = await readBody(event)
+        const connection = await db.getConnection()
+        try {
+            await connection.beginTransaction()
+            
+            // Update Period Lock
+            await connection.query(
+                `UPDATE accounting_periods SET is_locked = ?, locked_at = CASE WHEN ? = 1 THEN NOW() ELSE NULL END 
+                 WHERE period_id = ?`,
+                [body.is_locked ? 1 : 0, body.is_locked ? 1 : 0, body.id]
+            )
+
+            // Update Global System Lock Date
+            // Validasi: Lock Date adalah End Date dari periode "Tertua" yang masih Open? 
+            // ATAU Lock Date adalah End Date dari periode "Terbaru" yang Locked?
+            // Biasanya: Kita tidak boleh mengedit data SEBELUM Lock Date.
+            // Jadi Lock Date = MAX(End Date) dari semua periode yang Status=LOCKED.
+            
+            const [latestLock] = await connection.query<RowDataPacket[]>(
+                `SELECT MAX(end_date) as max FROM accounting_periods WHERE is_locked=1`
+            )
+            const newLockDate = latestLock[0]?.max || null
+            
+            await connection.query('UPDATE sys_settings SET lock_date = ? WHERE setting_id = 1', [newLockDate])
+            
+            await connection.commit()
+            return { message: body.is_locked ? 'Period Locked' : 'Period Unlocked' }
+        } catch (err) {
+            await connection.rollback()
+            throw err
+        } finally {
+            connection.release()
+        }
+    }
+  } catch (error: any) {
+    throw createError({ statusCode: 500, statusMessage: error.message })
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\reports\balance-sheet.get.ts
+=================================================
+import { RowDataPacket } from 'mysql2'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const query = getQuery(event)
+  
+  // Neraca is cumulative (As of Date X)
+  const asOfDate = query.end_date || new Date().toISOString().split('T')[0]
+
+  try {
+    // 1. Get Accounts (Asset, Liability, Equity)
+    const [accounts] = await db.query<RowDataPacket[]>(
+      `SELECT coa_id, coa_code, coa_name, account_class, normal_balance 
+       FROM coa_accounts 
+       WHERE account_class IN ('ASSET', 'LIABILITY', 'EQUITY')
+       ORDER BY coa_code ASC`
+    )
+
+    if (accounts.length === 0) return { assets: [], liabilities: [], equity: [], total_assets: 0, total_liabilities: 0, total_equity: 0 }
+
+    // 2. Fetch Cumulative Activity (Net Balance: Debit - Credit)
+    // Assets: Debit is positive. Liabilities/Equity: Credit is positive.
+    // We calculate Net Debit (Debit - Credit) for all.
+    // Then adjust sign for Liability/Equity.
+
+    // UNION Query for ALL history up to AsOfDate
+    const sql = `
+      SELECT 
+        coa_id, 
+        SUM(debit) - SUM(credit) as net_debit
+      FROM (
+        -- A. Journal Lines
+        SELECT l.coa_id, l.debit, l.credit
+        FROM journal_entry_lines l
+        JOIN journal_entries j ON l.journal_id = j.journal_id
+        WHERE j.journal_date <= ? AND j.status = 'posted'
+
+        UNION ALL
+
+        -- B. Cash Transactions - Header (Cash Account)
+        SELECT c.cash_account_id as coa_id, 
+          IF(c.transaction_type = 'in', c.total_amount, 0) as debit, 
+          IF(c.transaction_type = 'out', c.total_amount, 0) as credit
+        FROM cash_transactions c
+        WHERE c.transaction_date <= ? AND c.status = 'posted'
+
+        UNION ALL
+
+        -- C. Cash Transactions - Detail (Counter Account)
+        SELECT d.coa_id,
+          IF(c.transaction_type = 'out', d.amount, 0) as debit, 
+          IF(c.transaction_type = 'in', d.amount, 0) as credit
+        FROM cash_transaction_details d
+        JOIN cash_transactions c ON d.cash_id = c.cash_id
+        WHERE c.transaction_date <= ? AND c.status = 'posted'
+
+        UNION ALL
+
+        -- D. POS Transactions - Asset Side (Cash/Bank)
+        SELECT o.coa_id,
+          o.total_amount as debit,
+          0 as credit
+        FROM pos_orders o
+        WHERE o.created_at <= ?
+
+        UNION ALL
+
+        -- E. POS Transactions - Liability Side (Tax/Difference)
+        -- We'll use a specific COA for Tax (e.g., ID 17 = Hutang Pajak)
+        -- If the user has a different mapping, we should ideally fetch it from settings.
+        -- For now, let's map the 'Credit' side of the tax to COA 17.
+        SELECT 17 as coa_id,
+          0 as debit,
+          (o.total_amount - (SELECT SUM(subtotal) FROM pos_order_items WHERE order_id = o.id)) as credit
+        FROM pos_orders o
+        WHERE o.created_at <= ?
+        HAVING credit != 0
+
+      ) as unified_mutations
+      WHERE coa_id IN (?)
+      GROUP BY coa_id
+    `
+
+    const params = [
+      asOfDate,
+      asOfDate,
+      asOfDate,
+      asOfDate,
+      asOfDate,
+      accounts.map(a => a.coa_id)
+    ]
+
+    const [balances] = await db.query<RowDataPacket[]>(sql, params)
+    const balanceMap = new Map()
+    balances.forEach((b: any) => balanceMap.set(b.coa_id, Number(b.net_debit)))
+
+
+    // 3. Current Year Earnings (Laba Tahun Berjalan) Calculation
+    // We need to calculate Net Profit (Revenue - Expense) up to AsOfDate manually
+    // because Retained Earnings account might not be explicitly updated every day.
+    // Formula: Sum(Revenue - Expense) up to AsOfDate.
+    // Revenue: Credit - Debit. Expense: Debit - Credit.
+    // Net Income = (Revenue - Expense).
+    // Let's create a separate small query for Net Income.
+    // ... Actually, it's easier to just assume Retained Earnings is manual or calculated separately.
+    // BUT usually Balance Sheet MUST balance. Assets = Liab + Equity.
+    // If we rely on stored data only, it might not balance if Net Income is missing from Equity.
+    // Let's implement dynamic Net Income calculation and add it to Equity.
+
+    const netIncomeSql = `
+      SELECT 
+        SUM(CASE 
+          WHEN a.account_class = 'REVENUE' THEN (val.credit - val.debit)
+          WHEN a.account_class = 'EXPENSE' THEN (val.debit - val.credit) * -1 -- Expenses reduce equity
+          ELSE 0 
+        END) as net_income
+      FROM (
+        SELECT l.coa_id, SUM(l.debit) as debit, SUM(l.credit) as credit
+        FROM journal_entry_lines l JOIN journal_entries j ON l.journal_id = j.journal_id 
+        WHERE j.journal_date <= ? AND j.status = 'posted' GROUP BY l.coa_id
+        
+        UNION ALL
+
+        SELECT c.cash_account_id as coa_id, 
+          SUM(IF(c.transaction_type = 'in', c.total_amount, 0)) as debit, 
+          SUM(IF(c.transaction_type = 'out', c.total_amount, 0)) as credit
+        FROM cash_transactions c WHERE c.transaction_date <= ? AND c.status = 'posted' GROUP BY c.cash_account_id
+        
+        UNION ALL
+
+        SELECT d.coa_id,
+          SUM(IF(c.transaction_type = 'out', d.amount, 0)) as debit,
+          SUM(IF(c.transaction_type = 'in', d.amount, 0)) as credit
+        FROM cash_transaction_details d JOIN cash_transactions c ON d.cash_id = c.cash_id 
+        WHERE c.transaction_date <= ? AND c.status = 'posted' GROUP BY d.coa_id
+
+        UNION ALL
+
+        -- POS Revenue (Product Subtotals)
+        SELECT i.coa_id, 0 as debit, SUM(i.subtotal) as credit
+        FROM pos_order_items i JOIN pos_orders o ON i.order_id = o.id
+        WHERE o.created_at <= ? GROUP BY i.coa_id
+
+        UNION ALL
+
+        -- POS Tax/Adj (If treated as Revenue)
+        -- If Tax should be Revenue, we keep it here. 
+        -- If Tax should be Liability, we REMOVE it from here and add it to the Assets/Liabilities query below.
+        -- Given most business treat POS tax as PPN (Liability), let's assume Liability.
+        -- So we REMOVE the Tax-side from Current Earnings calculation.
+        SELECT 0 as coa_id, 0 as debit, 0 as credit WHERE 1=0
+      ) as val
+      JOIN coa_accounts a ON val.coa_id = a.coa_id
+      WHERE a.account_class IN ('REVENUE', 'EXPENSE')
+    `
+    const [incomeRows] = await db.query<RowDataPacket[]>(netIncomeSql, [asOfDate, asOfDate, asOfDate, asOfDate, asOfDate])
+    const currentEarnings = Number(incomeRows[0]?.net_income) || 0
+
+
+    // 4. Structure Report
+    const assets: any[] = []
+    const liabilities: any[] = []
+    const equity: any[] = []
+    
+    let totalAssets = 0
+    let totalLiabilities = 0
+    let totalEquity = 0
+
+    accounts.forEach((acc: any) => {
+      let amount = balanceMap.get(acc.coa_id) || 0
+      
+      if (acc.account_class === 'ASSET') {
+        // Debit is positive
+        if (amount !== 0) {
+          assets.push({ ...acc, amount })
+          totalAssets += amount
+        }
+      } else {
+        // Liability/Equity: Credit is positive.
+        // Net Debit = Debit - Credit. So Credit Balance = -(Net Debit).
+        amount = -amount 
+        
+        if (amount !== 0) {
+          if (acc.account_class === 'LIABILITY') {
+            liabilities.push({ ...acc, amount })
+            totalLiabilities += amount
+          } else {
+            equity.push({ ...acc, amount })
+            totalEquity += amount
+          }
+        }
+      }
+    })
+
+    // Add Current Earnings to Equity
+    if (currentEarnings !== 0) {
+      equity.push({
+        coa_code: '9999-System',
+        coa_name: 'Current Earnings (Laba Tahun Berjalan)',
+        amount: currentEarnings
+      })
+      totalEquity += currentEarnings
+    }
+
+    return {
+      as_of: asOfDate,
+      assets,
+      liabilities,
+      equity,
+      total_assets: totalAssets,
+      total_liabilities: totalLiabilities,
+      total_equity: totalEquity,
+      // Check Balance
+      is_balanced: Math.abs(totalAssets - (totalLiabilities + totalEquity)) < 0.01
+    }
+
+  } catch (error: any) {
+    console.error('Balance Sheet API Error:', error)
+    throw createError({ statusCode: 500, statusMessage: error.message })
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\reports\cash-flow.get.ts
+=================================================
+
+import { RowDataPacket } from 'mysql2'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const query = getQuery(event)
+  
+  const startDate = query.start_date || new Date().getFullYear() + '-01-01'
+  const endDate = query.end_date || new Date().toISOString().split('T')[0]
+
+  try {
+    // Cash Flow Direct Method
+    // We analyze the Counter Accounts in Cash Transactions to determine the nature of the flow.
+    // e.g. Cash Out to 'Salary Expense' (Operating).
+    // e.g. Cash In from 'Sales' (Operating).
+    // e.g. Cash Out to 'Equipment' (Investing).
+
+    // 1. Fetch Cash Details with COA info
+    // We need to know: Amount, Type (In/Out), COA Name, Cashflow Category.
+    const sql = `
+      SELECT 
+        d.amount,
+        c.transaction_date,
+        c.transaction_type, -- 'in' or 'out'
+        a.coa_name,
+        a.cashflow_category -- 'OPERATING', 'INVESTING', 'FINANCING'
+      FROM cash_transaction_details d
+      JOIN cash_transactions c ON d.cash_id = c.cash_id
+      JOIN coa_accounts a ON d.coa_id = a.coa_id
+      WHERE c.transaction_date BETWEEN ? AND ? AND c.status = 'posted'
+    `
+    
+    // Note: We also need to consider Journal Entries involving Cash Accounts if posting is manual?
+    // User requested "Manual Posting" earlier but we implemented Auto-Posting then reverted. 
+    // Actually, user said "Don't Auto Post" but "Data FROM Cash Table".
+    // So for Cash Flow, purely reading cash_transactions is perfect.
+    
+    const [rows] = await db.query<RowDataPacket[]>(sql, [startDate, endDate])
+
+    // 2. Group by Category
+    const operating = { in: 0, out: 0, details: [] as any[] }
+    const investing = { in: 0, out: 0, details: [] as any[] }
+    const financing = { in: 0, out: 0, details: [] as any[] }
+
+    rows.forEach((row: any) => {
+      const amount = Number(row.amount)
+      const category = row.cashflow_category || 'OPERATING' // Default to Operating if null
+      
+      let target
+      if (category === 'INVESTING') target = investing
+      else if (category === 'FINANCING') target = financing
+      else target = operating
+
+      if (row.transaction_type === 'in') {
+        target.in += amount
+      } else {
+        target.out += amount
+      }
+      
+      // Optional: Store detailed breakdown if needed for UI drill-down
+    })
+
+    const netOperating = operating.in - operating.out
+    const netInvesting = investing.in - investing.out
+    const netFinancing = financing.in - financing.out
+
+    // 3. Opening Cash Balance
+    // We need the balance of ALL Cash Accounts before startDate.
+    // This requires summing journal/cash history for all accounts with subclass 'CASH'/'BANK'.
+    const [cashAccounts] = await db.query<RowDataPacket[]>(
+      `SELECT coa_id FROM coa_accounts WHERE account_subclass IN ('CASH', 'BANK')`
+    )
+    const cashIds = cashAccounts.map((a: any) => a.coa_id)
+    
+    let openingCash = 0
+    if (cashIds.length > 0) {
+       // Similar cumulative logic as Balance Sheet but filtered for Cash IDs only
+       // Simplified: just query journal lines for these IDs? 
+       // But wait, user has separate cash table logic.
+       // Opening Balance = Sum(In) - Sum(Out) BEFORE start date from cash_transactions.
+       // + Opening Balance from Journal (if any manual journals exist).
+       // To be safe and consistent with previous "Union" logic, we should use the Union query.
+       // But for speed, let's just sum cash_transactions for now as primary source.
+       // (Assuming opening balance migration was done via Journal or Cash In).
+
+       const [opRow] = await db.query<RowDataPacket[]>(
+          `SELECT 
+            SUM(IF(transaction_type = 'in', total_amount, 0)) as total_in,
+            SUM(IF(transaction_type = 'out', total_amount, 0)) as total_out
+           FROM cash_transactions
+           WHERE transaction_date < ? AND status = 'posted'`,
+           [startDate]
+       )
+       openingCash = (Number(opRow[0]?.total_in) || 0) - (Number(opRow[0]?.total_out) || 0)
+    }
+
+    return {
+      period: { start: startDate, end: endDate },
+      operating: { ...operating, net: netOperating },
+      investing: { ...investing, net: netInvesting },
+      financing: { ...financing, net: netFinancing },
+      summary: {
+        opening_balance: openingCash,
+        net_change: netOperating + netInvesting + netFinancing,
+        ending_balance: openingCash + (netOperating + netInvesting + netFinancing)
+      }
+    }
+
+  } catch (error: any) {
+    console.error('Cash Flow API Error:', error)
+    throw createError({ statusCode: 500, statusMessage: error.message })
+  }
+})
+
+
+=================================================
+FILE: c:\laragon\www\Zynero_Vue\server\api\finance\reports\profit-loss.get.ts
+=================================================
+
+import { RowDataPacket } from 'mysql2'
+
+export default defineEventHandler(async (event) => {
+  const db = useDb()
+  const query = getQuery(event)
+  
+  const startDate = query.start_date || new Date().getFullYear() + '-01-01'
+  const endDate = query.end_date || new Date().toISOString().split('T')[0]
+
+  try {
+    // 1. Get Accounts (Revenue & Expense)
+    // We fetch ALL accounts first to structure the report
+    const [accounts] = await db.query<RowDataPacket[]>(
+      `SELECT coa_id, coa_code, coa_name, account_class, normal_balance 
+       FROM coa_accounts 
+       WHERE account_class IN ('REVENUE', 'EXPENSE')
+       ORDER BY coa_code ASC`
+    )
+
+    if (accounts.length === 0) return { revenue: [], expense: [], net_profit: 0 }
+
+    // 2. Fetch Balances for these accounts using UNION Logic (Journal + Cash)
+    // Positive Amount means CREDIT balance for REVENUE, DEBIT balance for EXPENSE (based on Normal Balance)
+    // Actually, let's just sum Net Activity (Credit - Debit) for Revenue, and (Debit - Credit) for Expense.
+    
+    // Helper for Union Query (Similar to Ledger but Grouped by COA)
+    const sql = `
+      SELECT 
+        coa_id, 
+        SUM(credit) - SUM(debit) as net_activity
+      FROM (
+        -- A. Journal Lines
+        SELECT l.coa_id, l.debit, l.credit
+        FROM journal_entry_lines l
+        JOIN journal_entries j ON l.journal_id = j.journal_id
+        WHERE j.journal_date BETWEEN ? AND ? AND j.status = 'posted'
+
+        UNION ALL
+
+        -- B. Cash Transactions - Header Side (Cash Account)
+        -- Revenue/Expense usually NOT Cash Account header, but just in case
+        SELECT c.cash_account_id as coa_id, 
+          IF(c.transaction_type = 'in', c.total_amount, 0) as debit, 
+          IF(c.transaction_type = 'out', c.total_amount, 0) as credit
+        FROM cash_transactions c
+        WHERE c.transaction_date BETWEEN ? AND ? AND c.status = 'posted'
+
+        UNION ALL
+
+        -- C. Cash Transactions - Detail Side (Counter Account)
+        -- Cash In -> Credit (Income), Cash Out -> Debit (Expense)
+        SELECT d.coa_id,
+          IF(c.transaction_type = 'out', d.amount, 0) as debit,
+          IF(c.transaction_type = 'in', d.amount, 0) as credit
+        FROM cash_transaction_details d
+        JOIN cash_transactions c ON d.cash_id = c.cash_id
+        WHERE c.transaction_date BETWEEN ? AND ? AND c.status = 'posted'
+
+        UNION ALL
+
+        -- D. POS Transactions - Revenue Side (Only items, tax is liability)
+        SELECT i.coa_id,
+          0 as debit,
+          i.subtotal as credit
+        FROM pos_order_items i
+        JOIN pos_orders o ON i.order_id = o.id
+        WHERE o.created_at BETWEEN ? AND ?
+
+      ) as unified_mutations
+      WHERE coa_id IN (?)
+      GROUP BY coa_id
+    `
+
+    const params = [
+      startDate, endDate, 
+      startDate, endDate, 
+      startDate, endDate, 
+      startDate, endDate, 
+      accounts.map(a => a.coa_id)
+    ]
+
+    const [balances] = await db.query<RowDataPacket[]>(sql, params)
+    
+    // Map Balances to Accounts
+    const balanceMap = new Map()
+    balances.forEach((b: any) => balanceMap.set(b.coa_id, Number(b.net_activity)))
+
+    // 3. Structure Report
+    const revenue = []
+    const expense = []
+    let totalRevenue = 0
+    let totalExpense = 0
+
+    for (const acc of accounts) {
+      let amount = balanceMap.get(acc.coa_id) || 0
+      
+      // Adjust sign based on Account Class
+      // Revenue: Credit is positive (Net Activity = Credit - Debit) -> ALREADY CORRECT
+      // Expense: Debit is positive (Net Activity = Credit - Debit) -> WE NEED TO NEGATE IT
+      if (acc.account_class === 'EXPENSE') {
+        amount = -amount
+      }
+
+      if (amount !== 0) {
+        const item = { ...acc, amount }
+        if (acc.account_class === 'REVENUE') {
+          revenue.push(item)
+          totalRevenue += amount
+        } else {
+          expense.push(item)
+          totalExpense += amount
+        }
+      }
+    }
+
+    return {
+      period: { start: startDate, end: endDate },
+      revenue,
+      expense,
+      total_revenue: totalRevenue,
+      total_expense: totalExpense,
+      net_profit: totalRevenue - totalExpense
+    }
+
+  } catch (error: any) {
+    console.error('Profit Loss API Error:', error)
+    throw createError({ statusCode: 500, statusMessage: error.message })
+  }
+})
+
+

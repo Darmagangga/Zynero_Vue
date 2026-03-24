@@ -1,0 +1,22 @@
+Table: roles
+id | int | NO | PRI |  | auto_increment
+name | varchar(50) | NO | UNI |  | 
+description | text | YES |  |  | 
+
+Table: role_permissions
+role_id | int | NO | PRI |  | 
+perm_key | varchar(50) | NO | PRI |  | 
+
+Table: users
+user_id | int | NO | PRI |  | auto_increment
+username | varchar(50) | NO | UNI |  | 
+password_hash | varchar(255) | NO |  |  | 
+full_name | varchar(100) | NO |  |  | 
+role | varchar(50) | YES |  | staff | 
+is_active | tinyint(1) | YES |  | 1 | 
+created_at | timestamp | YES |  | CURRENT_TIMESTAMP | DEFAULT_GENERATED
+last_login | timestamp | YES |  |  | 
+role_id | int | YES | MUL |  | 
+branch_id | int | YES | MUL | 1 | 
+access_all_branches | tinyint(1) | YES |  | 0 | 
+

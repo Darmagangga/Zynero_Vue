@@ -1,0 +1,7 @@
+line_id | int | NO | PRI |  | auto_increment
+journal_id | int | NO | MUL |  | 
+coa_id | bigint | NO | MUL |  | 
+description | varchar(255) | YES |  |  | 
+debit | decimal(15,2) | YES |  | 0.00 | 
+credit | decimal(15,2) | YES |  | 0.00 | 
+line_order | int | YES |  | 0 | 

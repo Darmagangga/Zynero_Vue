@@ -1,0 +1,33 @@
+{
+  "name": "zynero-vue",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "nuxt build",
+    "dev": "nuxt dev",
+    "generate": "nuxt generate",
+    "deploy:flux": "powershell -ExecutionPolicy Bypass -File scripts/prepare-flux-deploy.ps1",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "start": "node .output/server/index.mjs",
+    "deploy:build": "npm run build && npm run deploy:check",
+    "deploy:check": "node scripts/check-build.js",
+    "db:backup": "node scripts/backup-db.js",
+    "db:migrate": "node scripts/migrate-db.js"
+  },
+  "dependencies": {
+    "@nuxt/ui": "^2.18.7",
+    "@vueform/multiselect": "^2.6.11",
+    "@vueuse/core": "^14.2.1",
+    "apexcharts": "^3.54.1",
+    "lucide-vue-next": "^0.468.0",
+    "mysql2": "^3.11.5",
+    "nuxt": "^3.14.159",
+    "sweetalert2": "^11.26.22",
+    "vue": "latest",
+    "vue-router": "latest"
+  },
+  "devDependencies": {
+    "@nuxt/devtools": "^1.6.2"
+  }
+}
